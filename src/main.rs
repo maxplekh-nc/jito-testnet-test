@@ -4,19 +4,22 @@
 //!   cargo run -- <payer-keypair.json>
 //!
 //! The test sends the same transaction via three paths:
-//!   1. Jito sendTransaction  (testnet block-engine /api/v1/transactions)
-//!   2. Jito sendBundle       (testnet block-engine /api/v1/bundles)
-//!   3. Direct Solana RPC     (api.testnet.solana.com)
+//!   1. Jito sendTransaction  (exact official basic_txn.rs logic)
+//!   2. Jito sendBundle       (exact official basic_bundle.rs logic)
+//!   3. Direct Solana RPC     (control)
+//!
+//! The ONLY change from the official jito-sdk-rust examples is
+//! mainnet URLs → testnet URLs. Everything else is identical.
 //!
 //! Expected result if Jito testnet is working: all three land.
-//! Observed result (2026-04-02): only direct RPC lands.
+//! Observed result (2026-04-02, 2026-04-03): only direct RPC lands.
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose, Engine as _};
 use jito_sdk_rust::JitoJsonRpcSDK;
 use serde_json::json;
 use solana_client::rpc_client::RpcClient;
-use solana_instruction::Instruction;
+use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
 use solana_program::system_instruction;
 use solana_pubkey::Pubkey;
@@ -25,10 +28,9 @@ use solana_transaction::Transaction;
 use std::str::FromStr;
 use std::time::Instant;
 
-const JITO_TESTNET_URL: &str = "https://testnet.block-engine.jito.wtf/api/v1";
-const SOLANA_TESTNET_RPC: &str = "https://api.testnet.solana.com";
-const TIP_LAMPORTS: u64 = 10_000;
-const PRIORITY_FEE: u64 = 100_000;
+// Only difference from official examples: testnet instead of mainnet
+const JITO_URL: &str = "https://testnet.block-engine.jito.wtf/api/v1";
+const SOLANA_RPC: &str = "https://api.testnet.solana.com";
 
 fn main() -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
@@ -40,105 +42,177 @@ async fn run() -> Result<()> {
         .nth(1)
         .ok_or_else(|| anyhow!("Usage: cargo run -- <payer-keypair.json>"))?;
 
-    let payer = Keypair::read_from_file(&wallet_path)
+    let sender = Keypair::read_from_file(&wallet_path)
         .map_err(|e| anyhow!("Failed to read keypair from {wallet_path}: {e}"))?;
-    println!("Payer: {}", payer.pubkey());
+    println!("Sender pubkey: {}", sender.pubkey());
 
-    let solana_rpc = RpcClient::new(SOLANA_TESTNET_RPC.to_string());
-    let jito_sdk = JitoJsonRpcSDK::new(JITO_TESTNET_URL, None);
+    let solana_rpc = RpcClient::new(SOLANA_RPC.to_string());
+    let jito_sdk = JitoJsonRpcSDK::new(JITO_URL, None);
 
-    // Fetch tip account
-    let tip_account_str = jito_sdk.get_random_tip_account().await?;
-    let tip_account = Pubkey::from_str(&tip_account_str)?;
-    println!("Jito tip account: {tip_account}");
+    // Same as official example: system program as receiver
+    let receiver = Pubkey::from_str("11111111111111111111111111111112")?;
 
-    let blockhash = solana_rpc.get_latest_blockhash()?;
-    println!("Blockhash: {blockhash}");
+    // Get Jito tip account (same as official example)
+    let random_tip_account = jito_sdk.get_random_tip_account().await?;
+    let jito_tip_account = Pubkey::from_str(&random_tip_account)?;
+    println!("Jito tip account: {jito_tip_account}");
 
-    // --- Test 1: Jito sendTransaction ---
+    // Same amounts as official basic_txn.rs
+    let main_transfer_amount = 1_000; // 0.000001 SOL
+    let jito_tip_amount = 3_000; // 0.000003 SOL
+    let priority_fee_amount: u64 = 700_000; // micro-lamports
+
+    // --- Test 1: Jito sendTransaction (exact official basic_txn.rs logic) ---
     println!("\n=== Test 1: Jito sendTransaction ===");
-    let tx1 = build_tx(&payer, &tip_account, &solana_rpc, "jito-sendtx")?;
-    let serialized1 = general_purpose::STANDARD.encode(bincode::serialize(&tx1)?);
+    {
+        // SetComputeUnitPrice — identical to official example
+        let compute_budget_program_id =
+            Pubkey::from_str("ComputeBudget111111111111111111111111111111")?;
+        let mut instruction_data = vec![3u8];
+        instruction_data.extend_from_slice(&priority_fee_amount.to_le_bytes());
+        let set_compute_unit_price_ix = Instruction::new_with_bytes(
+            compute_budget_program_id,
+            &instruction_data,
+            vec![],
+        );
 
-    let resp1 = jito_sdk
-        .send_txn(Some(json!({"tx": serialized1})), false)
-        .await?;
-    match resp1["result"].as_str() {
-        Some(sig) => {
-            println!("Accepted, signature: {sig}");
-            poll_signature(&solana_rpc, sig, "Jito sendTransaction").await;
+        let main_transfer_ix = system_instruction::transfer(
+            &sender.pubkey(),
+            &receiver,
+            main_transfer_amount,
+        );
+        let jito_tip_ix = system_instruction::transfer(
+            &sender.pubkey(),
+            &jito_tip_account,
+            jito_tip_amount,
+        );
+
+        // Same instruction order as official: [CUPrice, Transfer, Tip]
+        let mut transaction = Transaction::new_with_payer(
+            &[set_compute_unit_price_ix, main_transfer_ix, jito_tip_ix],
+            Some(&sender.pubkey()),
+        );
+
+        let recent_blockhash = solana_rpc.get_latest_blockhash()?;
+        transaction.sign(&[&sender], recent_blockhash);
+
+        let serialized_tx =
+            general_purpose::STANDARD.encode(bincode::serialize(&transaction)?);
+
+        let params = json!({"tx": serialized_tx});
+        let response = jito_sdk.send_txn(Some(params), false).await?;
+
+        match response["result"].as_str() {
+            Some(sig) => {
+                println!("Accepted, signature: {sig}");
+                poll_signature(&solana_rpc, sig, "Jito sendTransaction").await;
+            }
+            None => println!(
+                "Rejected: {}",
+                serde_json::to_string_pretty(&response)?
+            ),
         }
-        None => println!("Rejected: {}", serde_json::to_string_pretty(&resp1)?),
     }
 
-    // --- Test 2: Jito sendBundle ---
+    // --- Test 2: Jito sendBundle (exact official basic_bundle.rs logic) ---
     println!("\n=== Test 2: Jito sendBundle ===");
-    let tx2 = build_tx(&payer, &tip_account, &solana_rpc, "jito-bundle")?;
-    let serialized2 = general_purpose::STANDARD.encode(bincode::serialize(&tx2)?);
+    {
+        let main_transfer_ix = system_instruction::transfer(
+            &sender.pubkey(),
+            &receiver,
+            main_transfer_amount,
+        );
+        let jito_tip_ix = system_instruction::transfer(
+            &sender.pubkey(),
+            &jito_tip_account,
+            jito_tip_amount,
+        );
 
-    let bundle_params = json!([
-        [serialized2],
-        {"encoding": "base64"}
-    ]);
-    let resp2 = jito_sdk.send_bundle(Some(bundle_params), None).await?;
-    match resp2["result"].as_str() {
-        Some(uuid) => {
-            println!("Accepted, bundle UUID: {uuid}");
-            poll_bundle(&jito_sdk, uuid).await;
+        // Memo instruction — identical to official basic_bundle.rs
+        let memo_program_id =
+            Pubkey::from_str("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")?;
+        let memo_ix = Instruction::new_with_bytes(
+            memo_program_id,
+            b"hello world jito bundle",
+            vec![AccountMeta::new(sender.pubkey(), true)],
+        );
+
+        // Same instruction order as official: [Transfer, Memo, Tip]
+        let mut transaction = Transaction::new_with_payer(
+            &[main_transfer_ix, memo_ix, jito_tip_ix],
+            Some(&sender.pubkey()),
+        );
+
+        let recent_blockhash = solana_rpc.get_latest_blockhash()?;
+        transaction.sign(&[&sender], recent_blockhash);
+
+        let serialized_tx =
+            general_purpose::STANDARD.encode(bincode::serialize(&transaction)?);
+
+        // Same bundle params as official example
+        let transactions = json!([serialized_tx]);
+        let params = json!([
+            transactions,
+            {
+                "encoding": "base64"
+            }
+        ]);
+
+        let response = jito_sdk.send_bundle(Some(params), None).await?;
+
+        match response["result"].as_str() {
+            Some(uuid) => {
+                println!("Accepted, bundle UUID: {uuid}");
+                poll_bundle(&jito_sdk, uuid).await;
+            }
+            None => println!(
+                "Rejected: {}",
+                serde_json::to_string_pretty(&response)?
+            ),
         }
-        None => println!("Rejected: {}", serde_json::to_string_pretty(&resp2)?),
     }
 
     // --- Test 3: Direct Solana RPC (control) ---
     println!("\n=== Test 3: Direct Solana RPC (control) ===");
-    let tx3 = build_tx(&payer, &tip_account, &solana_rpc, "direct-rpc")?;
-    match solana_rpc.send_and_confirm_transaction(&tx3) {
-        Ok(sig) => println!("LANDED: {sig}"),
-        Err(e) => println!("FAILED: {e}"),
+    {
+        // Same tx as Test 1
+        let compute_budget_program_id =
+            Pubkey::from_str("ComputeBudget111111111111111111111111111111")?;
+        let mut instruction_data = vec![3u8];
+        instruction_data.extend_from_slice(&priority_fee_amount.to_le_bytes());
+        let set_compute_unit_price_ix = Instruction::new_with_bytes(
+            compute_budget_program_id,
+            &instruction_data,
+            vec![],
+        );
+
+        let main_transfer_ix = system_instruction::transfer(
+            &sender.pubkey(),
+            &receiver,
+            main_transfer_amount,
+        );
+        let jito_tip_ix = system_instruction::transfer(
+            &sender.pubkey(),
+            &jito_tip_account,
+            jito_tip_amount,
+        );
+
+        let mut transaction = Transaction::new_with_payer(
+            &[set_compute_unit_price_ix, main_transfer_ix, jito_tip_ix],
+            Some(&sender.pubkey()),
+        );
+
+        let recent_blockhash = solana_rpc.get_latest_blockhash()?;
+        transaction.sign(&[&sender], recent_blockhash);
+
+        match solana_rpc.send_and_confirm_transaction(&transaction) {
+            Ok(sig) => println!("LANDED: {sig}"),
+            Err(e) => println!("FAILED: {e}"),
+        }
     }
 
     println!("\n=== Done ===");
     Ok(())
-}
-
-fn build_tx(
-    payer: &Keypair,
-    tip_account: &Pubkey,
-    rpc: &RpcClient,
-    memo: &str,
-) -> Result<Transaction> {
-    let compute_budget_id = Pubkey::from_str("ComputeBudget111111111111111111111111111111")?;
-
-    // SetComputeUnitPrice
-    let mut cu_price_data = vec![3u8];
-    cu_price_data.extend_from_slice(&PRIORITY_FEE.to_le_bytes());
-    let cu_price_ix = Instruction::new_with_bytes(compute_budget_id, &cu_price_data, vec![]);
-
-    // Self-transfer (0 lamports, standard benchmark tx)
-    let transfer_ix = system_instruction::transfer(&payer.pubkey(), &payer.pubkey(), 0);
-
-    // Memo
-    let memo_id = Pubkey::from_str("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")?;
-    let memo_ix = Instruction::new_with_bytes(
-        memo_id,
-        memo.as_bytes(),
-        vec![solana_instruction::AccountMeta::new_readonly(
-            payer.pubkey(),
-            true,
-        )],
-    );
-
-    // Jito tip
-    let tip_ix = system_instruction::transfer(&payer.pubkey(), tip_account, TIP_LAMPORTS);
-
-    let mut tx = Transaction::new_with_payer(
-        &[cu_price_ix, transfer_ix, memo_ix, tip_ix],
-        Some(&payer.pubkey()),
-    );
-
-    let blockhash = rpc.get_latest_blockhash()?;
-    tx.sign(&[payer], blockhash);
-    Ok(tx)
 }
 
 async fn poll_signature(rpc: &RpcClient, sig_str: &str, label: &str) {
@@ -154,7 +228,10 @@ async fn poll_signature(rpc: &RpcClient, sig_str: &str, label: &str) {
     for attempt in 1..=40 {
         match rpc.get_signature_status(&sig) {
             Ok(Some(Ok(()))) => {
-                println!("{label}: LANDED after {:.1}s", start.elapsed().as_secs_f64());
+                println!(
+                    "{label}: LANDED after {:.1}s",
+                    start.elapsed().as_secs_f64()
+                );
                 return;
             }
             Ok(Some(Err(e))) => {
@@ -171,7 +248,10 @@ async fn poll_signature(rpc: &RpcClient, sig_str: &str, label: &str) {
             println!("  ...waiting ({attempt}/40)");
         }
     }
-    println!("{label}: NOT LANDED after {:.1}s", start.elapsed().as_secs_f64());
+    println!(
+        "{label}: NOT LANDED after {:.1}s",
+        start.elapsed().as_secs_f64()
+    );
 }
 
 async fn poll_bundle(jito_sdk: &JitoJsonRpcSDK, uuid: &str) {

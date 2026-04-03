@@ -7,11 +7,18 @@ but they never land on-chain.
 
 Sends the **same transaction** via three paths:
 
-1. **Jito `sendTransaction`** — `POST /api/v1/transactions`
-2. **Jito `sendBundle`** — `POST /api/v1/bundles`
+1. **Jito `sendTransaction`** — exact logic from official [`basic_txn.rs`](https://github.com/jito-labs/jito-rust-rpc/blob/main/examples/basic_txn.rs)
+2. **Jito `sendBundle`** — exact logic from official [`basic_bundle.rs`](https://github.com/jito-labs/jito-rust-rpc/blob/main/examples/basic_bundle.rs)
 3. **Direct Solana RPC** — `api.testnet.solana.com` (control)
 
-Each transaction includes: ComputeUnitPrice + self-transfer + memo + Jito tip.
+The **only change** from the official `jito-sdk-rust` examples is:
+```
+- mainnet.block-engine.jito.wtf  →  testnet.block-engine.jito.wtf
+- api.mainnet-beta.solana.com    →  api.testnet.solana.com
+```
+
+Same amounts (1,000 lamports transfer, 3,000 tip, 700,000 priority fee),
+same instruction order, same serialization, same SDK calls.
 
 ## Usage
 
@@ -26,20 +33,20 @@ cargo run -- testnet-payer.json
 ## Observed result (2026-04-02, reproduced 2026-04-03)
 
 ```
-Payer: EZnWWvAR7NbkgdrCVoyx8GTHacT9N2JdaxnkfD75HjZe
-Jito tip account: CwWZzvRgmxj9WLLhdoWUVrHZ1J8db3w2iptKuAitHqoC
+Sender pubkey: EZnWWvAR7NbkgdrCVoyx8GTHacT9N2JdaxnkfD75HjZe
+Jito tip account: 4uRnem4BfVpZBv7kShVxUYtcipscgZMSHi3B9CSL6gAA
 
 === Test 1: Jito sendTransaction ===
-Accepted, signature: 3PNGiSGzMjxutjtenYYCMShmBepNgsBPmvPDgXW373m4i2PcduS2VPW9mNwRzLHVmVbmfercYMVv4GfXyJMG9sTk
-Jito sendTransaction: NOT LANDED after 24.5s
+Accepted, signature: jMV6mXE8t2WpzP19GVFxpcyLuDm5eB1cBRHMHp7DRtuugdWtRGwmZuKcRjoMgJmgUwiBEf3jMLU8T6j1F7CEpwr
+Jito sendTransaction: NOT LANDED after 24.6s
 
 === Test 2: Jito sendBundle ===
-Accepted, bundle UUID: e00d5c7356cbc042c50b2f5fa07666e4a93dc5f47240bbbb0eac55dddbd5e7f4
+Accepted, bundle UUID: 759383cc4a2124f7ceaa64d6affe41f70639bda6c8cb40220d3f06464041b4f5
   attempt 1: Invalid
 Bundle FAILED
 
 === Test 3: Direct Solana RPC (control) ===
-LANDED: jPW2EHvVmDEhw8EQbwv5RixDPNf3EmYd8WaZqEZZkjNPB9WZzxBXFwjPsVSQw7cRRbr35JHztVhoPfyHsNTCBf6
+LANDED: 5WmPm8LuGL3QKyBLCZLtQJhL7JAPt6iEAfYSTgndfcGrF835uHtdQ5K4Jh3ktxSdKozVqpPvqYinj1wDHcfzuTAg
 ```
 
 Jito testnet block-engine returns valid signatures/UUIDs but does not forward
@@ -47,6 +54,6 @@ transactions to testnet validators.
 
 ## Environment
 
-- `jito-sdk-rust` v0.3.2
+- `jito-sdk-rust` v0.3.2 (official Jito Rust SDK)
 - Block engine: `https://testnet.block-engine.jito.wtf/api/v1`
 - Solana testnet RPC: `https://api.testnet.solana.com`
