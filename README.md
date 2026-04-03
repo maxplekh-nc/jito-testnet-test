@@ -23,20 +23,23 @@ solana airdrop 1 -u testnet -k testnet-payer.json
 cargo run -- testnet-payer.json
 ```
 
-## Observed result (2026-04-02)
+## Observed result (2026-04-02, reproduced 2026-04-03)
 
 ```
+Payer: EZnWWvAR7NbkgdrCVoyx8GTHacT9N2JdaxnkfD75HjZe
+Jito tip account: CwWZzvRgmxj9WLLhdoWUVrHZ1J8db3w2iptKuAitHqoC
+
 === Test 1: Jito sendTransaction ===
-Accepted, signature: 2U2sks...
-Jito sendTransaction: NOT LANDED after 20.0s
+Accepted, signature: 3PNGiSGzMjxutjtenYYCMShmBepNgsBPmvPDgXW373m4i2PcduS2VPW9mNwRzLHVmVbmfercYMVv4GfXyJMG9sTk
+Jito sendTransaction: NOT LANDED after 24.5s
 
 === Test 2: Jito sendBundle ===
-Accepted, bundle UUID: 1336c7...
+Accepted, bundle UUID: e00d5c7356cbc042c50b2f5fa07666e4a93dc5f47240bbbb0eac55dddbd5e7f4
   attempt 1: Invalid
 Bundle FAILED
 
 === Test 3: Direct Solana RPC (control) ===
-LANDED: 4MKtLM...
+LANDED: jPW2EHvVmDEhw8EQbwv5RixDPNf3EmYd8WaZqEZZkjNPB9WZzxBXFwjPsVSQw7cRRbr35JHztVhoPfyHsNTCBf6
 ```
 
 Jito testnet block-engine returns valid signatures/UUIDs but does not forward
